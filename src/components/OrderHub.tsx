@@ -25,7 +25,8 @@ import {
 import { parseTrackingFile } from '@/lib/orderHub/parseTrackingFile';
 import { normalizeState, normalizeZip } from '@/lib/addressNormalize';
 import { capMaxQtyByWeight } from '@/lib/packing';
-import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
+import { PDFDocument, StandardFonts, rgb, type PDFFont, type PDFPage } from 'pdf-lib';
+import { toWinAnsiSafe, toAsciiOnly } from '@/lib/pdfText';
 import JSZip from 'jszip';
 import './OrderHub.css';
 
@@ -98,6 +99,9 @@ type MeasurableFont = { widthOfTextAtSize: (text: string, size: number) => numbe
 /**
  * Wrap header text on word boundaries using real font metrics. Words longer than
  * a full line are split by character as a last resort.
+ *
+ * Input is sanitized for WinAnsi first: StandardFonts throw from
+ * `widthOfTextAtSize` (and later `drawText`) on any character they cannot encode.
  */
 function wrapTextToWidth(
   text: string,
@@ -105,7 +109,9 @@ function wrapTextToWidth(
   fontSize: number,
   maxWidth: number
 ): string[] {
-  const normalized = (text || '').replace(/\s+/g, ' ').trim();
+  const normalized = toWinAnsiSafe(text || '')
+    .replace(/\s+/g, ' ')
+    .trim();
   if (!normalized) return [''];
 
   const fits = (candidate: string) => font.widthOfTextAtSize(candidate, fontSize) <= maxWidth;
@@ -149,6 +155,97 @@ function wrapTextToWidth(
 
   if (line) lines.push(line);
   return lines.length > 0 ? lines : [''];
+}
+
+type HeaderFonts = { bold: PDFFont; regular: PDFFont };
+
+/**
+ * Draw the per-product header page that precedes each product's labels in the
+ * Step 2 zip. `multiUnitNames` maps units-per-box (>1) to buyer names; null means
+ * every order for this product is a single unit.
+ *
+ * `clean` is applied to every string before it reaches the font. The caller passes
+ * `toWinAnsiSafe` normally and `toAsciiOnly` as a retry if encoding still throws.
+ */
+function drawLabelHeaderPage(
+  headerPage: PDFPage,
+  fonts: HeaderFonts,
+  productName: string,
+  multiUnitNames: Record<number, string[]> | null,
+  clean: (text: string) => string
+): void {
+  const { bold, regular } = fonts;
+  const { width, height } = headerPage.getSize();
+  const fontSize = HEADER_FONT_SIZE;
+  const lineHeight = fontSize + 3;
+  const left = HEADER_MARGIN;
+  const maxTextWidth = width - left * 2;
+  const black = rgb(0, 0, 0);
+  let y = height - 48;
+
+  for (const line of wrapTextToWidth(clean(`Product: ${productName}`), bold, fontSize, maxTextWidth)) {
+    headerPage.drawText(clean(line), { x: left, y, size: fontSize, font: bold, color: black });
+    y -= lineHeight;
+  }
+  y -= lineHeight;
+
+  if (multiUnitNames) {
+    const units = Object.keys(multiUnitNames)
+      .map(Number)
+      .sort((a, b) => b - a);
+    const lines: string[] = [];
+    for (const u of units) {
+      lines.push(`${u} pack:`);
+      for (const name of multiUnitNames[u]) lines.push(name);
+      lines.push('');
+    }
+    const restLines = wrapTextToWidth(
+      clean('The rest of the labels are 1 unit orders'),
+      regular,
+      fontSize,
+      maxTextWidth
+    );
+    const continuationLines = wrapTextToWidth(
+      clean('... (continued in multi-unit-report.txt)'),
+      regular,
+      fontSize,
+      maxTextWidth
+    );
+    const restHeight = (restLines.length + 1) * lineHeight;
+    const reservedHeight = restHeight + continuationLines.length * lineHeight;
+    let truncated = false;
+    for (const rawLine of lines) {
+      for (const line of wrapTextToWidth(clean(rawLine), regular, fontSize, maxTextWidth)) {
+        if (y - reservedHeight < 28) {
+          truncated = true;
+          break;
+        }
+        if (line.length > 0) {
+          headerPage.drawText(clean(line), { x: left, y, size: fontSize, font: regular, color: black });
+        }
+        y -= lineHeight;
+      }
+      if (truncated) break;
+    }
+    if (truncated) {
+      for (const line of continuationLines) {
+        if (y - restHeight < 28) break;
+        headerPage.drawText(clean(line), { x: left, y, size: fontSize, font: regular, color: black });
+        y -= lineHeight;
+      }
+    }
+    y -= lineHeight;
+    for (const line of restLines) {
+      if (y < 28) break;
+      headerPage.drawText(clean(line), { x: left, y, size: fontSize, font: regular, color: black });
+      y -= lineHeight;
+    }
+  } else {
+    for (const line of wrapTextToWidth(clean('Single-unit labels'), regular, fontSize, maxTextWidth)) {
+      headerPage.drawText(clean(line), { x: left, y, size: fontSize, font: regular, color: black });
+      y -= lineHeight;
+    }
+  }
 }
 
 function getUniqueOrderIds(rows: ParsedOrderRow[]): string[] {
@@ -603,107 +700,36 @@ export default function OrderHub() {
         const sourcePage = pdf.getPage(pageIndices[0]);
         const { width, height } = sourcePage.getSize();
 
-        const headerPage = newPdf.addPage([width, height]);
-        const bold = await newPdf.embedFont(StandardFonts.HelveticaBold);
-        const regular = await newPdf.embedFont(StandardFonts.Helvetica);
-        const fontSize = HEADER_FONT_SIZE;
-        const lineHeight = fontSize + 3;
-        const left = HEADER_MARGIN;
-        const maxTextWidth = width - left * 2;
-        let y = height - 48;
-        for (const line of wrapTextToWidth(`Product: ${productName}`, bold, fontSize, maxTextWidth)) {
-          headerPage.drawText(line, { x: left, y, size: fontSize, font: bold, color: rgb(0, 0, 0) });
-          y -= lineHeight;
-        }
-        y -= lineHeight;
+        const fonts: HeaderFonts = {
+          bold: await newPdf.embedFont(StandardFonts.HelveticaBold),
+          regular: await newPdf.embedFont(StandardFonts.Helvetica),
+        };
 
+        let multiUnitNames: Record<number, string[]> | null = null;
         if (hasMultiUnit) {
-          const byUnits: Record<number, string[]> = {};
+          multiUnitNames = {};
           for (const i of pageIndices) {
             const row = csvRows[i];
             if (row.unitsInThisBox <= 1) continue;
-            if (!byUnits[row.unitsInThisBox]) byUnits[row.unitsInThisBox] = [];
-            byUnits[row.unitsInThisBox].push((row.toName || '').trim());
+            if (!multiUnitNames[row.unitsInThisBox]) multiUnitNames[row.unitsInThisBox] = [];
+            multiUnitNames[row.unitsInThisBox].push((row.toName || '').trim());
           }
-          const units = Object.keys(byUnits)
-            .map(Number)
-            .sort((a, b) => b - a);
-          const lines: string[] = [];
-          for (const u of units) {
-            lines.push(`${u} pack:`);
-            for (const name of byUnits[u]) lines.push(name);
-            lines.push('');
-          }
-          const restLines = wrapTextToWidth(
-            'The rest of the labels are 1 unit orders',
-            regular,
-            fontSize,
-            maxTextWidth
+        }
+
+        // Header text is sanitized for WinAnsi (Helvetica cannot encode e.g. "ō").
+        // If encoding still throws, redraw the page with ASCII-only text instead of
+        // aborting the whole run.
+        let headerPage = newPdf.addPage([width, height]);
+        try {
+          drawLabelHeaderPage(headerPage, fonts, productName, multiUnitNames, toWinAnsiSafe);
+        } catch (headerErr) {
+          console.warn(
+            `[OrderHub] Could not encode header text for product "${productName}" (sku ${sku}); retrying with ASCII-only text.`,
+            headerErr
           );
-          const continuationLines = wrapTextToWidth(
-            '... (continued in multi-unit-report.txt)',
-            regular,
-            fontSize,
-            maxTextWidth
-          );
-          const restHeight = (restLines.length + 1) * lineHeight;
-          const reservedHeight = restHeight + continuationLines.length * lineHeight;
-          let truncated = false;
-          for (const rawLine of lines) {
-            for (const line of wrapTextToWidth(rawLine, regular, fontSize, maxTextWidth)) {
-              if (y - reservedHeight < 28) {
-                truncated = true;
-                break;
-              }
-              if (line.length > 0) {
-                headerPage.drawText(line, {
-                  x: left,
-                  y,
-                  size: fontSize,
-                  font: regular,
-                  color: rgb(0, 0, 0),
-                });
-              }
-              y -= lineHeight;
-            }
-            if (truncated) break;
-          }
-          if (truncated) {
-            for (const line of continuationLines) {
-              if (y - restHeight < 28) break;
-              headerPage.drawText(line, {
-                x: left,
-                y,
-                size: fontSize,
-                font: regular,
-                color: rgb(0, 0, 0),
-              });
-              y -= lineHeight;
-            }
-          }
-          y -= lineHeight;
-          for (const line of restLines) {
-            if (y < 28) break;
-            headerPage.drawText(line, {
-              x: left,
-              y,
-              size: fontSize,
-              font: regular,
-              color: rgb(0, 0, 0),
-            });
-            y -= lineHeight;
-          }
-        } else {
-          for (const line of wrapTextToWidth('Single-unit labels', regular, fontSize, maxTextWidth)) {
-            headerPage.drawText(line, {
-              x: left,
-              y,
-              size: fontSize,
-              font: regular,
-              color: rgb(0, 0, 0),
-            });
-            y -= lineHeight;
-          }
+          newPdf.removePage(newPdf.getPageCount() - 1);
+          headerPage = newPdf.addPage([width, height]);
+          drawLabelHeaderPage(headerPage, fonts, productName, multiUnitNames, toAsciiOnly);
         }
 
         for (const i of pageIndices) {
