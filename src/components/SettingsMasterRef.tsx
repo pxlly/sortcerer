@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { parseMasterReferenceCsv } from '@/lib/parseMasterReferenceCsv';
 import { parseCatalogInventory } from '@/lib/parseCatalogPdf';
+import { parseCatalogCsv } from '@/lib/parseCatalogCsv';
 import { capMaxQtyByWeight } from '@/lib/packing';
 import { masterRefDuplicateKey, normalizeSku } from '@/lib/masterRefKeys';
 import type { KeepaEnrichResult } from '@/lib/keepa';
@@ -49,6 +50,49 @@ function collapseBySku<T extends { sku: string }>(items: T[]): { items: T[]; col
   for (const item of items) byKey.set(normalizeSku(item.sku), item);
   return { items: [...byKey.values()], collapsed: items.length - byKey.size };
 }
+
+/** What a catalog export (Seller Central PDF or CSV) contributes per listing. */
+type CatalogRow = { sku: string; asin: string | null; product_name: string | null };
+
+type CatalogSource = {
+  /** Shown in the toast, e.g. "catalog PDF". */
+  label: string;
+  /** Repeated SKUs the parser already collapsed before handing rows over. */
+  collapsedInFile?: number;
+  /** Data rows the parser dropped (e.g. no SKU). */
+  skipped?: number;
+  /** Extra sentence appended to the summary (e.g. listing-status breakdown). */
+  note?: string;
+};
+
+/**
+ * Collapse repeated SKUs within one catalog file. The last occurrence wins, but its
+ * blank ASIN / title are filled from earlier occurrences so the kept row is the most complete.
+ */
+function collapseCatalogRows(items: CatalogRow[]): { items: CatalogRow[]; collapsed: number } {
+  const byKey = new Map<string, CatalogRow>();
+  for (const item of items) {
+    const key = normalizeSku(item.sku);
+    const prev = byKey.get(key);
+    if (prev) byKey.delete(key); // re-insert so the kept row takes the later position
+    byKey.set(key, {
+      sku: item.sku,
+      asin: item.asin || prev?.asin || null,
+      product_name: item.product_name || prev?.product_name || null,
+    });
+  }
+  return { items: [...byKey.values()], collapsed: items.length - byKey.size };
+}
+
+/** Rows per POST when a catalog import writes to the master reference. */
+const IMPORT_CHUNK_SIZE = 200;
+
+/** Catalog CSV uploads: Seller Central names the download .csv even when it is tab-separated. */
+const CATALOG_CSV_ACCEPT = '.csv,.tsv,.txt,text/csv,text/tab-separated-values,text/plain';
+
+type ImportProgress = { completed: number; total: number; status: string };
+
+type CatalogImportKind = 'pdf' | 'csv';
 
 const completeness = (row: Row) =>
   [row.weight_lb, row.max_qty_per_box, row.product_name, row.asin].filter(hasValue).length;
@@ -177,7 +221,8 @@ export default function SettingsMasterRef() {
   const [loading, setLoading] = useState(true);
   const [toast, setToast] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [pdfBusy, setPdfBusy] = useState(false);
+  const [catalogBusy, setCatalogBusy] = useState<CatalogImportKind | null>(null);
+  const [importProgress, setImportProgress] = useState<ImportProgress | null>(null);
   const [keepaBusy, setKeepaBusy] = useState(false);
   const [enrichProgress, setEnrichProgress] = useState<EnrichProgress | null>(null);
   const [pausedRun, setPausedRun] = useState<EnrichRun | null>(null);
@@ -185,6 +230,7 @@ export default function SettingsMasterRef() {
   const pauseRequestedRef = useRef(false);
   const csvRef = useRef<HTMLInputElement>(null);
   const pdfRef = useRef<HTMLInputElement>(null);
+  const catalogCsvRef = useRef<HTMLInputElement>(null);
 
   const showToast = (m: string, durationMs = 4000) => {
     setToast(m);
@@ -293,13 +339,113 @@ export default function SettingsMasterRef() {
     reader.readAsText(file, 'UTF-8');
   };
 
-  const importPdf = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  /**
+   * Shared tail of every catalog import (Seller Central PDF or CSV). Compares the parsed
+   * listings against the current master list: new SKUs are added with weight/max left
+   * blank for API Enrich; SKUs already present keep every existing value and only get a
+   * blank ASIN / product name filled in. Writes go out in chunks so a large export shows
+   * progress and never sends one oversized request.
+   */
+  const importCatalogRows = async (incoming: CatalogRow[], source: CatalogSource) => {
+    const { items: parsed, collapsed } = collapseCatalogRows(incoming);
+    const duplicatesCollapsed = (source.collapsedInFile ?? 0) + collapsed;
+    const skipped = source.skipped ?? 0;
+
+    setImportProgress({ completed: 0, total: 0, status: 'Checking against the master reference…' });
+    const existingIndex = indexBySku(await currentRows());
+    const toWrite: Row[] = [];
+    let newCount = 0;
+    let existingCount = 0;
+    let filledCount = 0;
+    for (const r of parsed) {
+      const match = findExisting(existingIndex, r.sku);
+      if (!match) {
+        newCount++;
+        toWrite.push({
+          asin: r.asin,
+          sku: r.sku,
+          weight_lb: null,
+          max_qty_per_box: null,
+          product_name: r.product_name,
+        });
+        continue;
+      }
+      existingCount++;
+      const fillAsin = !hasValue(match.asin) && !!r.asin;
+      const fillName = !hasValue(match.product_name) && !!r.product_name;
+      if (fillAsin || fillName) {
+        filledCount++;
+        toWrite.push({
+          asin: fillAsin ? r.asin : match.asin,
+          sku: match.sku,
+          weight_lb: match.weight_lb,
+          max_qty_per_box: match.max_qty_per_box,
+          product_name: fillName ? r.product_name : match.product_name,
+        });
+      }
+    }
+
+    if (toWrite.length > 0) {
+      for (let start = 0; start < toWrite.length; start += IMPORT_CHUNK_SIZE) {
+        const chunk = toWrite.slice(start, start + IMPORT_CHUNK_SIZE);
+        setImportProgress({
+          completed: start,
+          total: toWrite.length,
+          status: `Saving ${plural(toWrite.length, 'row')} from ${source.label}…`,
+        });
+        try {
+          await upsertRows(chunk, false);
+        } catch (err: unknown) {
+          const message = err instanceof Error ? err.message : 'Upsert failed';
+          throw new Error(
+            `${message} (${start} of ${toWrite.length} rows from ${source.label} were saved before the error)`
+          );
+        }
+      }
+      setImportProgress({ completed: toWrite.length, total: toWrite.length, status: 'Refreshing…' });
+      await load();
+    }
+
+    const kept =
+      existingCount > 0
+        ? ` (kept existing values${filledCount ? `; filled in blank ASIN/name on ${filledCount}` : ''})`
+        : '';
+    const inFile = duplicatesCollapsed
+      ? ` Collapsed ${plural(duplicatesCollapsed, 'repeated SKU')} in the file.`
+      : '';
+    const note = source.note ? ` ${source.note}` : '';
+    showToast(
+      newCount === 0
+        ? `${source.label}: no new products — all ${plural(existingCount, 'SKU')} are already in the master reference${kept}, ${skipped} skipped.${inFile}${note}`
+        : `Imported ${plural(parsed.length, 'row')} from ${source.label}: ${newCount} new, ${existingCount} already in master reference${kept}, ${skipped} skipped.${inFile}${note} Use API Enrich for missing weight/max.`,
+      10000
+    );
+  };
+
+  /** Run one catalog import end to end with busy/progress/error handling. */
+  const runCatalogImport = async (
+    kind: CatalogImportKind,
+    file: File,
+    parse: (file: File) => Promise<void>
+  ) => {
+    setCatalogBusy(kind);
+    setError(null);
+    setImportProgress(null);
+    try {
+      await parse(file);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Import failed');
+    } finally {
+      setCatalogBusy(null);
+      setImportProgress(null);
+    }
+  };
+
+  const importPdf = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
-    setPdfBusy(true);
-    setError(null);
-    try {
+    void runCatalogImport('pdf', file, async () => {
       const pdfjs = await import('pdfjs-dist');
       // Use CDN worker matching installed pdfjs version
       pdfjs.GlobalWorkerOptions.workerSrc = `https://unpkg.com/pdfjs-dist@${pdfjs.version}/build/pdf.worker.min.mjs`;
@@ -319,62 +465,40 @@ export default function SettingsMasterRef() {
         showToast('No ASIN/SKU pairs found in PDF. Export Manage Inventory from Seller Central.');
         return;
       }
-
-      // Compare against the current master list: new SKUs are added; SKUs already present
-      // keep every existing value and only get blank ASIN / product name filled in.
-      const existingIndex = indexBySku(await currentRows());
-      const toWrite: Row[] = [];
-      let newCount = 0;
-      let existingCount = 0;
-      let filledCount = 0;
-      for (const r of parsed) {
-        const match = findExisting(existingIndex, r.sku);
-        if (!match) {
-          newCount++;
-          toWrite.push({
-            asin: r.asin,
-            sku: r.sku,
-            weight_lb: null,
-            max_qty_per_box: null,
-            product_name: r.productName || null,
-          });
-          continue;
-        }
-        existingCount++;
-        const fillAsin = !hasValue(match.asin) && !!r.asin;
-        const fillName = !hasValue(match.product_name) && !!r.productName;
-        if (fillAsin || fillName) {
-          filledCount++;
-          toWrite.push({
-            asin: fillAsin ? r.asin : match.asin,
-            sku: match.sku,
-            weight_lb: match.weight_lb,
-            max_qty_per_box: match.max_qty_per_box,
-            product_name: fillName ? r.productName : match.product_name,
-          });
-        }
-      }
-
-      if (toWrite.length > 0) await upsertRows(toWrite);
-
-      const kept =
-        existingCount > 0
-          ? ` (kept existing values${filledCount ? `; filled in blank ASIN/name on ${filledCount}` : ''})`
-          : '';
-      const inFile = duplicatesCollapsed
-        ? ` Collapsed ${plural(duplicatesCollapsed, 'repeated SKU')} in the PDF.`
-        : '';
-      showToast(
-        newCount === 0
-          ? `Catalog PDF: no new products — all ${plural(existingCount, 'SKU')} are already in the master reference${kept}.${inFile}`
-          : `Imported ${plural(parsed.length, 'row')} from catalog PDF: ${newCount} new, ${existingCount} already in master reference${kept}.${inFile} Use API Enrich for missing weight/max.`,
-        10000
+      await importCatalogRows(
+        parsed.map((r) => ({ sku: r.sku, asin: r.asin, product_name: r.productName || null })),
+        { label: 'catalog PDF', collapsedInFile: duplicatesCollapsed }
       );
-    } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'PDF parse failed');
-    } finally {
-      setPdfBusy(false);
-    }
+    });
+  };
+
+  const importCatalogCsv = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    void runCatalogImport('csv', file, async () => {
+      const text = await file.text();
+      const result = parseCatalogCsv(text);
+      if (!result.detectedColumns.sku) {
+        const headers = result.detectedColumns.headers.slice(0, 8).join(', ');
+        throw new Error(
+          `No SKU column found in ${file.name}. Expected a Seller Central "Manage All Inventory" download (SKU / ASIN / Product Title).` +
+            (headers ? ` Columns seen: ${headers}.` : '')
+        );
+      }
+      if (result.rows.length === 0) {
+        showToast(`No rows with a SKU in ${file.name}.`);
+        return;
+      }
+      const statusEntries = Object.entries(result.statusCounts);
+      const note = statusEntries.length
+        ? `Status in file: ${statusEntries.map(([status, n]) => `${n} ${status}`).join(', ')}.`
+        : undefined;
+      await importCatalogRows(
+        result.rows.map(({ sku, asin, product_name }) => ({ sku, asin, product_name })),
+        { label: 'catalog CSV', skipped: result.skipped, note }
+      );
+    });
   };
 
   /**
@@ -820,16 +944,31 @@ export default function SettingsMasterRef() {
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem', marginBottom: '1rem' }}>
           <input ref={csvRef} type="file" accept=".csv" onChange={importCsv} style={{ display: 'none' }} />
           <input ref={pdfRef} type="file" accept="application/pdf" onChange={importPdf} style={{ display: 'none' }} />
+          <input
+            ref={catalogCsvRef}
+            type="file"
+            accept={CATALOG_CSV_ACCEPT}
+            onChange={importCatalogCsv}
+            style={{ display: 'none' }}
+          />
           <button type="button" className="order-hub-btn" onClick={() => csvRef.current?.click()}>
             Import CSV
           </button>
           <button
             type="button"
             className="order-hub-btn"
-            disabled={pdfBusy}
+            disabled={catalogBusy !== null}
             onClick={() => pdfRef.current?.click()}
           >
-            {pdfBusy ? 'Parsing PDF…' : 'Import catalog PDF'}
+            {catalogBusy === 'pdf' ? 'Importing PDF…' : 'Import catalog PDF'}
+          </button>
+          <button
+            type="button"
+            className="order-hub-btn"
+            disabled={catalogBusy !== null}
+            onClick={() => catalogCsvRef.current?.click()}
+          >
+            {catalogBusy === 'csv' ? 'Importing CSV…' : 'Import catalog CSV'}
           </button>
           <button type="button" className="order-hub-btn" onClick={exportCsv} disabled={rows.length === 0}>
             Export CSV
@@ -862,6 +1001,27 @@ export default function SettingsMasterRef() {
             </button>
           )}
         </div>
+        <p className="order-hub-meta" style={{ marginTop: '-0.5rem', marginBottom: '1rem' }}>
+          Catalog CSV: Seller Central → Inventory → Manage All Inventory → Download. Catalog imports
+          add SKU, ASIN and title only; use API Enrich for weight and max/box.
+        </p>
+        {importProgress && (
+          <div className="settings-enrich-progress" role="status" aria-live="polite">
+            <div className="settings-enrich-progress-copy">
+              <span>{importProgress.status}</span>
+              {importProgress.total > 0 && (
+                <span>
+                  {importProgress.completed}/{importProgress.total}
+                </span>
+              )}
+            </div>
+            <progress
+              value={importProgress.total > 0 ? importProgress.completed : undefined}
+              max={Math.max(1, importProgress.total)}
+              aria-label="Catalog import progress"
+            />
+          </div>
+        )}
         {enrichProgress && (
           <div className="settings-enrich-progress" role="status" aria-live="polite">
             <div className="settings-enrich-progress-copy">
@@ -902,7 +1062,7 @@ export default function SettingsMasterRef() {
               </tbody>
             </table>
             {rows.length === 0 && (
-              <p className="order-hub-meta">No entries yet. Import a CSV or Seller Central inventory PDF.</p>
+              <p className="order-hub-meta">No entries yet. Import a CSV or a Seller Central inventory PDF/CSV.</p>
             )}
           </div>
         )}
